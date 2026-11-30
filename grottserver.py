@@ -21,9 +21,9 @@ from grottdata import procdata
 logger = logging.getLogger(__name__)
 
 # grottserver.py emulates the server.growatt.com website and is initial developed for debugging and testing grott.
-# Updated: 2025-04-11
+# Updated: 2026-11-30
 # Version:
-vrmserver = "3.2.1_20250608"
+vrmserver = "1.0.1 (SFM)"
 
 loggerreg = {}
 commandresponse =  defaultdict(dict)
