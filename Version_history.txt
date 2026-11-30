@@ -279,3 +279,7 @@ Complement bugfix prepared by KBraham (issue / pull request #41)
 - Fix and add missing environment variables.
 - Remove dependency on unnecessary InfluxDB V2 'All Orgs' permission.
 - Fix docker file.
+1.0.1 (SFM)
+- grottserver: keep records that are split over multiple network reads (buffer per connection) instead of discarding them.
+- grottserver: return the inverter write result (06 response) in the API, it was overwritten.
+- grottserver: passthrough recognises data from the Growatt server by its connection, also works when ggrowattip/ip is a hostname.
