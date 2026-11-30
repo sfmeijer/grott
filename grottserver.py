@@ -896,6 +896,8 @@ class sendrecvserver:
         self.send_queuereg = send_queuereg
         self.channel = {}
         self.lastmessage = {}                                                   #to detect inactive connections
+        self.rxbuffer = {}                                                      #per socket receive buffer (records can be split over multiple reads)
+        self.forwards = set()                                                   #sockets connected to the growatt server (passthrough)
 
         logger.info(f"Grottserver - Ready to listen at: {host}:{port}")
 
@@ -962,93 +964,54 @@ class sendrecvserver:
             else:
                 # Existing connection
                 try:
-                    #read buffer until empty!!!!
-                    msgbuffer = b''
-                    buffsize = 1024
-                    while True:
-                        part = s.recv(buffsize)
-                        msgbuffer += part
-                        if len(part) < buffsize:
-                        # either 0 or end of data
-                            break
-                    logger.debug(f"received data before buffersplit processing:")
-                    logger.debug("\n{0}".format(format_multi_line("\t", msgbuffer)))
-                    #process the data
-                    if msgbuffer:
-                        #split buffer if contain multiple records
-                        logger.debug("start message buffer processing")
-                        reclength = int.from_bytes(msgbuffer[4:6],"big")
-                        buflength = len(msgbuffer)
-                        header = "".join("{:02x}".format(n) for n in msgbuffer[0:8])
-                        protocol = header[6:8]
-                        #set recordlength correction header + crc (if included).
-                        if protocol in ("05","06"):
-                           lcrc = 8
-                        else:
-                            lcrc = 6
-                        buflength = len(msgbuffer)
-                        if reclength + lcrc > buflength:
-                            logger.debug("Invalid Record (length) detected")
-                            return
-                        while reclength + lcrc <= buflength:
-                            logger.debug("Process message buffer split processing")
-                            #get first message
-                            data = msgbuffer[0:reclength+lcrc]
-                            #set last reference time (for removing inactive connections)
-                            self.lastmessage[s] = time.time()
-                            header = "".join("{:02x}".format(n) for n in data[0:8])
-                            rectype = header[14:16]
-                            seqno = header[0:4]
-                            # pass data to growatt
-                            try:
-                                if conf.serverpassthrough:
-                                    sRaddr = s.getpeername()
-                                    if sRaddr[0] == conf.growattip and sRaddr[1] == int(conf.growattport) :
-                                        logger.debug("handle_readble_socket, data from growatt server will be ignored")
-                                        logger.debug("handle_readble_socket, original data:\n{0} \n".format(format_multi_line("\t",data,80)))
-                                        #no further processing needed
-                                        return()
-                                    else:
-                                        logger.debug("handle_readble_socket, process data to sent to growatt server")
-
-                                        if rectype in ("03", "04", "16","50", "1b", "19","20","29"):
-                                            #forward only specific recordtypes
-                                            #get qname for growatt server based on growatt address and client addres
-                                            gLaddr = self.channel[s].getsockname()
-                                            qname = gLaddr[0]+"_"+str(gLaddr[1])
-
-                                            try:
-                                                logger.debug("handle_readble_socket, put data on growatt queue: %s",qname)
-                                                self.send_queuereg[qname].put(data)
-                                            except Exception as e:
-                                                logger.warning("handle_readble_socket, exception in data forwarding %s", e)
-                                                return()
-
-                                            logger.debug("handle_readble_socket, data forwarded to growatt server")
-                                            #wait for ack from growatt server
-                                            if rectype == "03":
-                                                self.waitsync(seqno,s,2)
-                                            #    time.sleep(0.1)
-                                        else:
-                                            logger.debug("handle_readble_socket, data filtered and not forwarded to growatt server:")
-
-                            except Exception as e:
-                                logger.warning("handle_readble_socket, Growatt passthrough error: %s",e)
-                                logger.warning("handle_readble_socket, continue without forwarding")
-
-                            #Process the data
-                            self.process_data(conf,s, data)
-                            #create buffer with remaining messages
-                            if buflength > reclength+lcrc:
-                                logger.debug("handle_readble_socket, process additional messages in buffer")
-                                msgbuffer = msgbuffer[reclength+lcrc:buflength]
-                                reclength = int.from_bytes(msgbuffer[4:6],"big")
-                                buflength = len(msgbuffer)
-                            else: break
-                    else:
+                    # One recv per select() event. Data that does not (yet) form a complete
+                    # record is kept in self.rxbuffer[s] and completed by the next read.
+                    part = s.recv(4096)
+                    if not part:
                         # Empty read means connection is closed, perform cleanup
                         logger.warning("handle_readble_socket, empty read, close connection")
                         self.close_connection(conf,s)
+                        return
+
+                    msgbuffer = self.rxbuffer.get(s, b'') + part
+                    logger.debug(f"received data before buffersplit processing:")
+                    logger.debug("\n{0}".format(format_multi_line("\t", msgbuffer)))
+
+                    # split buffer into complete records
+                    while len(msgbuffer) >= 8:
+                        protocol = "{:02x}".format(msgbuffer[3])
+                        reclength = int.from_bytes(msgbuffer[4:6],"big")
+                        if protocol not in ("00","02","05","06") or msgbuffer[2] != 0 or reclength < 2 or reclength > 65000:
+                            # not a valid header: we lost track of the record boundaries, drop buffer to resync
+                            logger.warning("handle_readble_socket, invalid record header, %s bytes discarded", len(msgbuffer))
+                            logger.debug("\n{0}".format(format_multi_line("\t", msgbuffer)))
+                            msgbuffer = b''
+                            break
+                        #set recordlength correction header + crc (if included).
+                        if protocol in ("05","06"):
+                            lcrc = 8
+                        else:
+                            lcrc = 6
+                        if len(msgbuffer) < reclength + lcrc:
+                            logger.debug("handle_readble_socket, incomplete record (%s of %s bytes), wait for more data", len(msgbuffer), reclength + lcrc)
+                            break
+
+                        data = msgbuffer[0:reclength+lcrc]
+                        msgbuffer = msgbuffer[reclength+lcrc:]
+                        #set last reference time (for removing inactive connections)
+                        self.lastmessage[s] = time.time()
+
+                        # pass data to growatt
+                        if conf.serverpassthrough:
+                            if not self.passthrough(conf, s, data):
+                                #data from growatt server, no further processing needed
+                                continue
+
+                        #Process the data
+                        self.process_data(conf,s, data)
+
+                    if s.fileno() != -1:
+                        self.rxbuffer[s] = msgbuffer
 
                 #except ConnectionResetError:
                 except Exception as e:
@@ -1060,6 +1023,39 @@ class sendrecvserver:
             logger.warning("handle_readble_socket, generic exception, closing connection: %s",e)
             self.close_connection(conf,s)
 
+
+    def passthrough(self, conf, s, data):
+        """Forward a datalogger record to the growatt server.
+        Returns False if the record came from the growatt server (record must be ignored),
+        True if the record came from a datalogger (record must be processed by grott)."""
+        if s in self.forwards:
+            # identify by socket, not by address: growattip can be a hostname (e.g. server.growatt.com)
+            logger.debug("handle_readble_socket, data from growatt server will be ignored")
+            logger.debug("handle_readble_socket, original data:\n{0} \n".format(format_multi_line("\t",data,80)))
+            return False
+
+        try:
+            header = "".join("{:02x}".format(n) for n in data[0:8])
+            rectype = header[14:16]
+            seqno = header[0:4]
+            logger.debug("handle_readble_socket, process data to sent to growatt server")
+            if rectype in ("03", "04", "16","50", "1b", "19","20","29"):
+                #forward only specific recordtypes
+                #get qname for growatt server based on growatt address and client addres
+                gLaddr = self.channel[s].getsockname()
+                qname = gLaddr[0]+"_"+str(gLaddr[1])
+                logger.debug("handle_readble_socket, put data on growatt queue: %s",qname)
+                self.send_queuereg[qname].put(data)
+                logger.debug("handle_readble_socket, data forwarded to growatt server")
+                #wait for ack from growatt server
+                if rectype == "03":
+                    self.waitsync(seqno,s,2)
+            else:
+                logger.debug("handle_readble_socket, data filtered and not forwarded to growatt server:")
+        except Exception as e:
+            logger.warning("handle_readble_socket, Growatt passthrough error: %s",e)
+            logger.warning("handle_readble_socket, continue without forwarding")
+        return True
 
     def handle_writable_socket(self, conf, s, trname):
         #logger.debug("handle_writable_socket for: %s",s)
@@ -1074,7 +1070,7 @@ class sendrecvserver:
                 #try for debug 007
                 client_address, client_port = s.getpeername()
                 if conf.serverpassthrough:
-                    if client_address == self.forwardip and client_port == int(self.forwardport):
+                    if s in self.forwards:
                         client_address, client_port = s.getsockname()
             except Exception as e:
                 logger.warning("handle_writable_socket, socket error: %s",e)
@@ -1151,6 +1147,7 @@ class sendrecvserver:
                 #get actual growatt server address if DNS name is used in .ini settings
                 self.forwardip, self.forwardport = forward.getpeername()
                 self.send_queuereg[gqname] = queue.Queue()
+                self.forwards.add(forward)
 
                 #create forward channel pair
                 self.channel[connection] = forward
@@ -1233,10 +1230,16 @@ class sendrecvserver:
         except Exception as e:
             logger.debugv("clean connection queues error:  %s", e)
 
+        #clean receive buffers and forward administration
+        self.rxbuffer.pop(s, None)
+        self.forwards.discard(s)
+
         #clean channels
         if s in self.channel:
                 del self.channel[s]
         if conf.serverpassthrough:
+            self.rxbuffer.pop(pt_socket, None)
+            self.forwards.discard(pt_socket)
             if pt_socket in self.channel:
                 del self.channel[pt_socket]
 
