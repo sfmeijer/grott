@@ -1409,7 +1409,7 @@ class sendrecvserver:
                     # command 06 response has ack (result) + value. We will create a 06 response and a 05 response (for reg administration)
                     commandresponse["06"][regkey] = {"value" : value , "result" : result}
                     commandresponse["05"][regkey] = {"value" : value}
-                if rectype == "18" :
+                elif rectype == "18" :
                     commandresponse["18"][regkey] = {"result" : result}
                 else :
                     #rectype 05 or 19
