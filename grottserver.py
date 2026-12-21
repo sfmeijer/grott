@@ -7,6 +7,7 @@ import threading
 import time
 import http.server
 import json, codecs
+import re
 from itertools import cycle
 #from io import BytesIO
 from datetime import datetime
@@ -167,6 +168,37 @@ def htmlsendresp(self, responserc, responseheader,  responsetxt) :
         self.end_headers()
         self.wfile.write(responsetxt)
         if verbose: print("\t - Grotthttpserver - http response send: ", responserc, responseheader, responsetxt)
+
+# Datalogger clock management (1.0.2 SFM)
+# The clock is set when a 29 record shows an invalid clock (e.g. after a datalogger restart)
+# or a drift larger than CLOCK_MAX_DRIFT. Dataloggers that never send 29 records get the
+# clock set as fallback when their inverters have been active for CLOCK_FALLBACK_ACTIVE seconds.
+CLOCK_MAX_DRIFT = 120            # seconds
+CLOCK_SET_INTERVAL = 6 * 3600    # seconds between clock commands (not for an invalid clock)
+CLOCK_INVALID_INTERVAL = 60      # seconds between clock commands for an invalid clock
+CLOCK_DRIFT_WINDOW = 3600        # seconds of 29 records used for the drift estimate
+CLOCK_MIN_SAMPLES = 3            # 29 records needed in the window before acting on drift
+CLOCK_FALLBACK_ACTIVE = 3600     # seconds of continuous data records without any 29 record
+CLOCK_FALLBACK_GAP = 900         # a longer gap between data records restarts the active period
+CLOCK_PATTERN = re.compile(rb"(\d{4})-(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d)")
+clockreg = {}
+
+def clockstate(loggerid):
+    return clockreg.setdefault(loggerid, {"has29": False, "samples": [], "lastset": 0.0, "firstdata": None, "lastdata": None})
+
+def parse_logger_clock(plain):
+    """Return (datetime or None if invalid, clock text) or (None, None) when no clock is present."""
+    m = CLOCK_PATTERN.search(plain)
+    if not m:
+        return None, None
+    text = m.group(0).decode()
+    y, mo, d, h, mi, s = (int(x) for x in m.groups())
+    if y < 2020:
+        return None, text
+    try:
+        return datetime(y, mo, d, h, mi, s), text
+    except ValueError:
+        return None, text
 
 def createtimecommand(self, protocol,deviceid,loggerid,sequenceno) :
         protocol = protocol
@@ -1256,6 +1288,53 @@ class sendrecvserver:
         returncc = 0
         return(returncc)
 
+    def send_clock(self, protocol, loggerid, qname, reason):
+        clockstate(loggerid)["lastset"] = time.time()
+        clockstate(loggerid)["samples"] = []
+        logger.info("clock command sent to datalogger %s: %s", loggerid, reason)
+        self.send_queuereg[qname].put(createtimecommand(self, protocol, "01", loggerid, "0001"))
+
+    def check_clock_29(self, protocol, loggerid, result_string, qname):
+        """Check the datalogger clock in a 29 record and set it when invalid or drifted."""
+        try:
+            clock, text = parse_logger_clock(bytes.fromhex(result_string))
+            if text is None:
+                return
+            st = clockstate(loggerid)
+            st["has29"] = True
+            now = time.time()
+            if clock is None:
+                if now - st["lastset"] > CLOCK_INVALID_INTERVAL:
+                    self.send_clock(protocol, loggerid, qname, f"invalid datalogger clock {text}")
+                return
+            # the clock is read when the record is built, so delivery delay only makes it look later:
+            # the highest drift in the window is the best estimate
+            drift = (clock - datetime.now()).total_seconds()
+            st["samples"] = [(t, d) for t, d in st["samples"] if now - t <= CLOCK_DRIFT_WINDOW] + [(now, drift)]
+            estimate = max(d for _, d in st["samples"])
+            logger.debug("datalogger %s clock %s, drift %.0f s, estimate %.0f s (%d samples)", loggerid, text, drift, estimate, len(st["samples"]))
+            if len(st["samples"]) >= CLOCK_MIN_SAMPLES and abs(estimate) > CLOCK_MAX_DRIFT and now - st["lastset"] > CLOCK_SET_INTERVAL:
+                self.send_clock(protocol, loggerid, qname, f"clock drift {estimate:.0f} s")
+        except Exception as e:
+            logger.warning("check_clock_29, error: %s", e)
+
+    def note_data_record(self, loggerid):
+        """Register a data record, used to detect active inverters for the clock fallback."""
+        st = clockstate(loggerid)
+        now = time.time()
+        if st["lastdata"] is None or now - st["lastdata"] > CLOCK_FALLBACK_GAP:
+            st["firstdata"] = now
+        st["lastdata"] = now
+
+    def check_clock_fallback(self, protocol, loggerid, qname):
+        """Set the clock for dataloggers that never send 29 records, once their inverters are active."""
+        st = clockstate(loggerid)
+        if st["has29"] or st["firstdata"] is None:
+            return
+        now = time.time()
+        if now - st["lastdata"] <= CLOCK_FALLBACK_GAP and now - st["firstdata"] > CLOCK_FALLBACK_ACTIVE and now - st["lastset"] > CLOCK_SET_INTERVAL:
+            self.send_clock(protocol, loggerid, qname, "no 29 records from this datalogger (fallback)")
+
     def process_data(self, conf, s, data):
 
         #self.send_queuereg[qname].put(response)
@@ -1317,6 +1396,7 @@ class sendrecvserver:
                     loggerreg[loggerid] = {"ip" : client_address, "port" : client_port, "protocol" : header[6:8]}
                     logger.debug(f"process_data, datalogger id: {loggerid} added by ping: {loggerreg[loggerid]}")
 
+                self.check_clock_fallback(protocol, loggerid, qname)
 
             #v0.0.14: remove "29" (no response will be sent for this record!)
             elif rectype in ("03", "04", "50", "1b", "20"):
@@ -1337,6 +1417,9 @@ class sendrecvserver:
                 if verbose:
                     print("\t - Grottserver - Response: ")
                     print(format_multi_line("\t\t", response))
+
+                if rectype == "04" :
+                    self.note_data_record(loggerid)
 
                 if conf.mode=="server" :
                     procdatarc = self.process_data_record(conf,data)
@@ -1368,13 +1451,8 @@ class sendrecvserver:
                     #add invertid
                     loggerreg[loggerid].update({inverterid : {"inverterno" : deviceid, "power" : 0}} )
                     logger.debug("Inverter id added: %s", inverterid)
-                    #send response
-                    self.send_queuereg[qname].put(response)
-                    #wait some time before response on announcement is processed (maybe create a waitsync routine?)
-                    #self.waitsync(sequencenumber,s)
-                    #time.sleep(5)
-                    # Create time command en put on queue
-                    response = createtimecommand(self,protocol,deviceid,loggerid,"0001")
+                    # 1.0.2 (SFM): no clock command on announce anymore, the clock is managed by
+                    # check_clock_29 / check_clock_fallback. The ack is sent as response below.
                     if verbose: print("\t - Grottserver 03 announce data record processed")
 
             elif rectype in ("19","05","06","18"):
@@ -1435,6 +1513,7 @@ class sendrecvserver:
             elif rectype in ("29") :
                 if verbose: print("\t - Grottserver - " + header[12:16] + " record received, no response needed")
                 response = None
+                self.check_clock_29(protocol, loggerid, result_string, qname)
 
             #elif rectype in ("99") :
                 #placeholder for communicating from html server to sendrecv server
