@@ -283,3 +283,10 @@ Complement bugfix prepared by KBraham (issue / pull request #41)
 - grottserver: keep records that are split over multiple network reads (buffer per connection) instead of discarding them.
 - grottserver: return the inverter write result (06 response) in the API, it was overwritten.
 - grottserver: passthrough recognises data from the Growatt server by its connection, also works when ggrowattip/ip is a hostname.
+1.0.2 (SFM)
+- grottserver: the datalogger clock is no longer set after every announce (03) record.
+  The clock in the datalogger status record (29) is checked instead: the clock is set immediately
+  when it is invalid (e.g. 2000-00-00 after a datalogger restart) and when the drift is more than
+  2 minutes (at most once per 6 hours). Dataloggers that never send 29 records get the clock set
+  once their inverters have sent data records for an hour (at most once per 6 hours).
+  Setting the clock after every announce slowed down sending buffered records about ten times.
