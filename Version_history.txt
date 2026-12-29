@@ -290,3 +290,12 @@ Complement bugfix prepared by KBraham (issue / pull request #41)
   2 minutes (at most once per 6 hours). Dataloggers that never send 29 records get the clock set
   once their inverters have sent data records for an hour (at most once per 6 hours).
   Setting the clock after every announce slowed down sending buffered records about ten times.
+1.0.3 (SFM)
+- grottserver: the datalogger clock (register 31) is read actively: on the first ping after start, every
+  6 hours and when a 29 record shows that an RF stick restarted. The clock is only set when the datalogger
+  clock itself is invalid or drifted more than 2 minutes. RF sticks restarting (every morning, and on dark
+  days at dawn and dusk) no longer cause clock commands.
+- grottserver: dataloggers that do not answer the clock read use the clock in 29 records; an invalid stick
+  clock only counts when the stick has been running for 10 minutes without getting the time.
+- grottserver: passthrough no longer waits 2 seconds after forwarding an announce (03) before answering it.
+- grottserver: passthrough no longer forwards 19 records (answers to grott's own register reads) to Growatt.
