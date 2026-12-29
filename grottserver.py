@@ -169,22 +169,55 @@ def htmlsendresp(self, responserc, responseheader,  responsetxt) :
         self.wfile.write(responsetxt)
         if verbose: print("\t - Grotthttpserver - http response send: ", responserc, responseheader, responsetxt)
 
-# Datalogger clock management (1.0.2 SFM)
-# The clock is set when a 29 record shows an invalid clock (e.g. after a datalogger restart)
-# or a drift larger than CLOCK_MAX_DRIFT. Dataloggers that never send 29 records get the
-# clock set as fallback when their inverters have been active for CLOCK_FALLBACK_ACTIVE seconds.
+# Datalogger clock management (1.0.3 SFM)
+# The datalogger clock (register 31) is read actively with a 19 query: on the first ping after
+# Grott starts, every CLOCK_READ_INTERVAL seconds and when a 29 record shows that an RF stick
+# restarted. The clock is only set when the datalogger clock itself is invalid or drifted more
+# than CLOCK_MAX_DRIFT.
+# Dataloggers that do not answer the read fall back to the clock in 29 records (an invalid
+# clock only counts when the stick has been running CLOCK_INVALID29_UPTIME seconds without time,
+# because RF sticks get the time from the datalogger by themselves). Dataloggers that do not
+# answer the read and never send 29 records get the clock set when their inverters have been
+# active for CLOCK_FALLBACK_ACTIVE seconds.
 CLOCK_MAX_DRIFT = 120            # seconds
 CLOCK_SET_INTERVAL = 6 * 3600    # seconds between clock commands (not for an invalid clock)
 CLOCK_INVALID_INTERVAL = 60      # seconds between clock commands for an invalid clock
-CLOCK_DRIFT_WINDOW = 3600        # seconds of 29 records used for the drift estimate
-CLOCK_MIN_SAMPLES = 3            # 29 records needed in the window before acting on drift
-CLOCK_FALLBACK_ACTIVE = 3600     # seconds of continuous data records without any 29 record
-CLOCK_FALLBACK_GAP = 900         # a longer gap between data records restarts the active period
+CLOCK_READ_INTERVAL = 6 * 3600   # seconds between periodic clock reads
+CLOCK_READ_TIMEOUT = 15          # seconds to wait for the answer to a clock read
+CLOCK_READ_MIN_INTERVAL = 60     # seconds between clock reads triggered by 29 records
+CLOCK_INVALID29_UPTIME = 600     # fallback: act on an invalid 29 clock only when the stick runs this long without time
+CLOCK_DRIFT_WINDOW = 3600        # fallback: seconds of 29 records used for the drift estimate
+CLOCK_MIN_SAMPLES = 3            # fallback: 29 records needed in the window before acting on drift
+CLOCK_FALLBACK_ACTIVE = 3600     # fallback: seconds of continuous data records without any 29 record
+CLOCK_FALLBACK_GAP = 900         # fallback: a longer gap between data records restarts the active period
+CLOCK_REGISTER = 31
 CLOCK_PATTERN = re.compile(rb"(\d{4})-(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d)")
 clockreg = {}
 
 def clockstate(loggerid):
-    return clockreg.setdefault(loggerid, {"has29": False, "samples": [], "lastset": 0.0, "firstdata": None, "lastdata": None})
+    return clockreg.setdefault(loggerid, {"has29": False, "samples": [], "lastset": 0.0, "firstdata": None, "lastdata": None,
+                                          "readsupported": None, "readpending": 0.0, "lastread": 0.0})
+
+def stick_uptime(text):
+    """Seconds since an RF stick started, from a reset clock text like 2000-00-00 00:02:06."""
+    m = CLOCK_PATTERN.search(text.encode() if isinstance(text, str) else text)
+    if not m:
+        return 0
+    y, mo, d, h, mi, s = (int(x) for x in m.groups())
+    return d * 86400 + h * 3600 + mi * 60 + s
+
+def createreadcommand(protocol, loggerid, register):
+    """Create a 19 query that reads one datalogger register."""
+    body = loggerid.encode('ISO-8859-1').hex()
+    if protocol == "06":
+        body = body + "0000000000000000000000000000000000000000"
+    body = body + "{:04x}".format(register) + "{:04x}".format(register)
+    bodylen = int(len(body) / 2 + 2)
+    record = bytes.fromhex("0001" + "00" + protocol + "{:04x}".format(bodylen) + "01" + "19" + body)
+    if protocol != "02":
+        record = bytes.fromhex(decrypt(record))
+        record = record + calc_crc(record).to_bytes(2, "big")
+    return record
 
 def parse_logger_clock(plain):
     """Return (datetime or None if invalid, clock text) or (None, None) when no clock is present."""
@@ -1069,9 +1102,9 @@ class sendrecvserver:
         try:
             header = "".join("{:02x}".format(n) for n in data[0:8])
             rectype = header[14:16]
-            seqno = header[0:4]
             logger.debug("handle_readble_socket, process data to sent to growatt server")
-            if rectype in ("03", "04", "16","50", "1b", "19","20","29"):
+            # 1.0.3 (SFM): 19 records are answers to grott's own register reads and are not forwarded
+            if rectype in ("03", "04", "16","50", "1b","20","29"):
                 #forward only specific recordtypes
                 #get qname for growatt server based on growatt address and client addres
                 gLaddr = self.channel[s].getsockname()
@@ -1079,9 +1112,6 @@ class sendrecvserver:
                 logger.debug("handle_readble_socket, put data on growatt queue: %s",qname)
                 self.send_queuereg[qname].put(data)
                 logger.debug("handle_readble_socket, data forwarded to growatt server")
-                #wait for ack from growatt server
-                if rectype == "03":
-                    self.waitsync(seqno,s,2)
             else:
                 logger.debug("handle_readble_socket, data filtered and not forwarded to growatt server:")
         except Exception as e:
@@ -1275,12 +1305,6 @@ class sendrecvserver:
             if pt_socket in self.channel:
                 del self.channel[pt_socket]
 
-    def waitsync(self,sequencenumber,sendersock,timeout=1):
-        #this routine will wait on (ack/nack) response for a message
-        #wil lbe crteadted in the future, no only perform a wait to give the remote (e.g. client or growatt server) the time to response.
-        logger.debug("waitsync, wait for response on msg:{0} from: {1}".format(sequencenumber,sendersock))
-        time.sleep(timeout)
-
     def process_data_record(self,conf,data):
         """this routine will process the growatt datarecords"""
         procdata(conf,data)
@@ -1289,13 +1313,69 @@ class sendrecvserver:
         return(returncc)
 
     def send_clock(self, protocol, loggerid, qname, reason):
-        clockstate(loggerid)["lastset"] = time.time()
-        clockstate(loggerid)["samples"] = []
+        st = clockstate(loggerid)
+        st["lastset"] = time.time()
+        st["samples"] = []
+        if st["readsupported"]:
+            # verify the new clock with a read on the next ping
+            st["lastread"] = 0.0
         logger.info("clock command sent to datalogger %s: %s", loggerid, reason)
         self.send_queuereg[qname].put(createtimecommand(self, protocol, "01", loggerid, "0001"))
 
+    def send_clock_read(self, protocol, loggerid, qname, reason):
+        st = clockstate(loggerid)
+        now = time.time()
+        st["readpending"] = now
+        st["lastread"] = now
+        try:
+            del commandresponse["19"]["{:04x}".format(CLOCK_REGISTER)]
+        except KeyError:
+            pass
+        logger.debug("clock read sent to datalogger %s: %s", loggerid, reason)
+        self.send_queuereg[qname].put(createreadcommand(protocol, loggerid, CLOCK_REGISTER))
+
+    def check_clock_read_timeout(self, loggerid):
+        """Detect dataloggers that do not answer the clock read."""
+        st = clockstate(loggerid)
+        if st["readpending"] and time.time() - st["readpending"] > CLOCK_READ_TIMEOUT:
+            st["readpending"] = 0.0
+            if st["readsupported"] is None:
+                st["readsupported"] = False
+                logger.info("datalogger %s does not answer the clock read (register %d), using 29 records instead", loggerid, CLOCK_REGISTER)
+
+    def check_clock_reply(self, protocol, loggerid, value, qname):
+        """Check the datalogger clock from the answer to a read of register 31."""
+        try:
+            st = clockstate(loggerid)
+            st["readpending"] = 0.0
+            if st["readsupported"] is not True:
+                logger.info("datalogger %s answers the clock read (register %d)", loggerid, CLOCK_REGISTER)
+            st["readsupported"] = True
+            clock, text = parse_logger_clock(value.encode('ISO-8859-1'))
+            now = time.time()
+            if clock is None:
+                if now - st["lastset"] > CLOCK_INVALID_INTERVAL:
+                    self.send_clock(protocol, loggerid, qname, f"invalid datalogger clock {text or repr(value)}")
+                return
+            drift = (clock - datetime.now()).total_seconds()
+            logger.debug("datalogger %s clock %s (register %d), drift %.0f s", loggerid, text, CLOCK_REGISTER, drift)
+            if abs(drift) > CLOCK_MAX_DRIFT and now - st["lastset"] > CLOCK_SET_INTERVAL:
+                self.send_clock(protocol, loggerid, qname, f"clock drift {drift:.0f} s")
+        except Exception as e:
+            logger.warning("check_clock_reply, error: %s", e)
+
+    def check_clock_ping(self, protocol, loggerid, qname):
+        """On a ping: read the datalogger clock when due, or use the fallback."""
+        st = clockstate(loggerid)
+        self.check_clock_read_timeout(loggerid)
+        if st["readsupported"] is False:
+            self.check_clock_fallback(protocol, loggerid, qname)
+            return
+        if not st["readpending"] and (st["lastread"] == 0.0 or time.time() - st["lastread"] > CLOCK_READ_INTERVAL):
+            self.send_clock_read(protocol, loggerid, qname, "first ping" if st["lastread"] == 0.0 and st["lastset"] == 0.0 else "periodic check")
+
     def check_clock_29(self, protocol, loggerid, result_string, qname):
-        """Check the datalogger clock in a 29 record and set it when invalid or drifted."""
+        """Use the clock in a 29 record: trigger a clock read, or (fallback) set the clock."""
         try:
             clock, text = parse_logger_clock(bytes.fromhex(result_string))
             if text is None:
@@ -1303,9 +1383,20 @@ class sendrecvserver:
             st = clockstate(loggerid)
             st["has29"] = True
             now = time.time()
+            self.check_clock_read_timeout(loggerid)
+            if st["readsupported"] is not False:
+                # the 29 clock is the clock of the RF stick: a reset clock means the stick restarted,
+                # check the datalogger clock itself instead of setting it
+                if clock is None and not st["readpending"] and now - st["lastread"] > CLOCK_READ_MIN_INTERVAL:
+                    self.send_clock_read(protocol, loggerid, qname, f"RF stick restarted (29 clock {text})")
+                return
             if clock is None:
-                if now - st["lastset"] > CLOCK_INVALID_INTERVAL:
-                    self.send_clock(protocol, loggerid, qname, f"invalid datalogger clock {text}")
+                # fallback: a reset stick clock counts the time since the stick started. A stick takes
+                # the time from the datalogger by itself within minutes, so only act when the stick has
+                # been running for CLOCK_INVALID29_UPTIME seconds and its clock is still invalid.
+                uptime = stick_uptime(text)
+                if uptime >= CLOCK_INVALID29_UPTIME and now - st["lastset"] > CLOCK_INVALID_INTERVAL:
+                    self.send_clock(protocol, loggerid, qname, f"invalid datalogger clock {text} (stick running {uptime} s without time)")
                 return
             # the clock is read when the record is built, so delivery delay only makes it look later:
             # the highest drift in the window is the best estimate
@@ -1396,7 +1487,7 @@ class sendrecvserver:
                     loggerreg[loggerid] = {"ip" : client_address, "port" : client_port, "protocol" : header[6:8]}
                     logger.debug(f"process_data, datalogger id: {loggerid} added by ping: {loggerreg[loggerid]}")
 
-                self.check_clock_fallback(protocol, loggerid, qname)
+                self.check_clock_ping(protocol, loggerid, qname)
 
             #v0.0.14: remove "29" (no response will be sent for this record!)
             elif rectype in ("03", "04", "50", "1b", "20"):
@@ -1495,6 +1586,8 @@ class sendrecvserver:
                 else :
                     #rectype 05 or 19
                     commandresponse[rectype][regkey] = {"value" : value}
+                    if rectype == "19" and register == CLOCK_REGISTER :
+                        self.check_clock_reply(protocol, loggerid, value, qname)
 
                 response = None
 
