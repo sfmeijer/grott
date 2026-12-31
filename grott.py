@@ -12,7 +12,7 @@ from grottsniffer import Sniff
 from grottserver import *
 #from collections import defaultdict
 
-VERREL = "1.0.3 (SFM)"
+VERREL = "1.0.4 (SFM)"
 
 #set logging definities
 LOGGERFORMAT = '%(asctime)s - %(name)s - \t%(levelname)s: %(message)s'
