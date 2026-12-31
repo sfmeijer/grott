@@ -302,4 +302,8 @@ Complement bugfix prepared by KBraham (issue / pull request #41)
 1.0.4 (SFM)
 - grottserver: records with an invalid CRC are discarded before they are forwarded to the Growatt server
   (passthrough) or processed. They are not acknowledged, so the datalogger sends them again later.
+- grottserver: inverters are also registered from data records (04/50), not only from announces (03).
+  Some dataloggers only announce when they start, not when they reconnect, so after a Grott restart the
+  API answered "no or no valid invertid specified" until the datalogger restarted. A new device address
+  (e.g. after re-pairing an RF stick) is also taken over from data records.
 - grottserver: clock log messages no longer assume that 29 records come from RF sticks.

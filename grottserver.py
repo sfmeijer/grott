@@ -1438,6 +1438,42 @@ class sendrecvserver:
         if now - st["lastdata"] <= CLOCK_FALLBACK_GAP and now - st["firstdata"] > CLOCK_FALLBACK_ACTIVE and now - st["lastset"] > CLOCK_SET_INTERVAL:
             self.send_clock(protocol, loggerid, qname, "no 29 records from this datalogger (fallback)")
 
+    def register_inverter(self, data, header, deviceid, client_address, client_port, rectype):
+        """Register the datalogger and the inverter (with its device address) from an 03, 04 or 50 record."""
+        if header[6:8] in ("05","06") :
+            result_string = decrypt(data)
+        else :
+            result_string = data.hex()
+        try:
+            loggerid = codecs.decode(result_string[16:36], "hex").decode('ISO-8859-1')
+            if header[6:8] in ("02","05") :
+                inverterid = result_string[36:56]
+            else :
+                inverterid = result_string[76:96]
+            inverterid = codecs.decode(inverterid, "hex").decode('ISO-8859-1')
+        except Exception as e:
+            logger.debug("register_inverter, no serials in record: %s", e)
+            return
+        # a data record with a damaged or empty serial (e.g. all zero bytes) must not be registered;
+        # an announce is registered as before
+        if rectype != "03" and not (len(inverterid) == 10 and inverterid.isascii() and inverterid.isalnum()):
+            logger.debug("register_inverter, invalid inverter serial in %s record ignored: %r", rectype, inverterid)
+            return
+
+        try:
+            loggerreg[loggerid].update({"ip" : client_address, "port" : client_port, "protocol" : header[6:8]})
+        except:
+            loggerreg[loggerid] = {"ip" : client_address, "port" : client_port, "protocol" : header[6:8]}
+            logger.debug("Datalogger id added by: %s", loggerid)
+
+        known = loggerreg[loggerid].get(inverterid)
+        if rectype == "03" or not isinstance(known, dict) :
+            loggerreg[loggerid].update({inverterid : {"inverterno" : deviceid, "power" : 0}} )
+            logger.debug("Inverter id added by %s record: %s (device %s)", rectype, inverterid, deviceid)
+        elif known.get("inverterno") != deviceid :
+            logger.info("Inverter %s moved from device %s to %s", inverterid, known.get("inverterno"), deviceid)
+            known["inverterno"] = deviceid
+
     def process_data(self, conf, s, data):
 
         #self.send_queuereg[qname].put(response)
@@ -1528,32 +1564,12 @@ class sendrecvserver:
                     procdatarc = self.process_data_record(conf,data)
                     logger.debug("data record process ended with renturncode: %s",procdatarc)
 
+                if rectype in ("03", "04", "50") :
+                    # register logger/inverter id. 1.0.4 (SFM): also from data records, because some
+                    # dataloggers only announce (03) when they start, not when they reconnect.
+                    self.register_inverter(data, header, deviceid, client_address, client_port, rectype)
+
                 if rectype in ("03") :
-                # init record register logger/inverter id (including sessionid?)
-                # decrypt body.
-                    if header[6:8] in ("05","06") :
-                        #print("header1 : ", header[6:8])
-                        result_string = decrypt(data)
-                    else :
-                        result_string = data.hex()
-
-                    loggerid = result_string[16:36]
-                    loggerid = codecs.decode(loggerid, "hex").decode('ISO-8859-1')
-                    if header[6:8] in ("02","05") :
-                        inverterid = result_string[36:56]
-                    else :
-                        inverterid = result_string[76:96]
-                    inverterid = codecs.decode(inverterid, "hex").decode('ISO-8859-1')
-
-                    try:
-                        loggerreg[loggerid].update({"ip" : client_address, "port" : client_port, "protocol" : header[6:8]})
-                    except:
-                        loggerreg[loggerid] = {"ip" : client_address, "port" : client_port, "protocol" : header[6:8]}
-                        logger.debug("Datalogger id added by: %s", loggerid)
-
-                    #add invertid
-                    loggerreg[loggerid].update({inverterid : {"inverterno" : deviceid, "power" : 0}} )
-                    logger.debug("Inverter id added: %s", inverterid)
                     # 1.0.2 (SFM): no clock command on announce anymore, the clock is managed by
                     # check_clock_29 / check_clock_fallback. The ack is sent as response below.
                     if verbose: print("\t - Grottserver 03 announce data record processed")
