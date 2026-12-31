@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 # grottserver.py emulates the server.growatt.com website and is initial developed for debugging and testing grott.
 # Updated: 2026-12-29
 # Version:
-vrmserver = "1.0.3 (SFM)"
+vrmserver = "1.0.4 (SFM)"
 
 loggerreg = {}
 commandresponse =  defaultdict(dict)
@@ -132,6 +132,12 @@ def calc_crc(data):
                 crc >>= 1
     return crc
 
+def record_crc_ok(data):
+    """True if a complete record has a valid CRC (protocol 05/06) or carries no CRC (protocol 00/02)."""
+    if data[3] not in (5, 6):
+        return True
+    return int.from_bytes(data[-2:], "big") == calc_crc(data[:-2])
+
 def validate_record(xdata):
     # validata data record on length and CRC (for "05" and "06" records)
     logger.debug("validate data record")
@@ -171,13 +177,13 @@ def htmlsendresp(self, responserc, responseheader,  responsetxt) :
 
 # Datalogger clock management (1.0.3 SFM)
 # The datalogger clock (register 31) is read actively with a 19 query: on the first ping after
-# Grott starts, every CLOCK_READ_INTERVAL seconds and when a 29 record shows that an RF stick
-# restarted. The clock is only set when the datalogger clock itself is invalid or drifted more
-# than CLOCK_MAX_DRIFT.
+# Grott starts, every CLOCK_READ_INTERVAL seconds and when a status record (29) shows a reset
+# clock (the device that sends it restarted). The clock is only set when the datalogger clock
+# itself is invalid or drifted more than CLOCK_MAX_DRIFT.
 # Dataloggers that do not answer the read fall back to the clock in 29 records (an invalid
-# clock only counts when the stick has been running CLOCK_INVALID29_UPTIME seconds without time,
-# because RF sticks get the time from the datalogger by themselves). Dataloggers that do not
-# answer the read and never send 29 records get the clock set when their inverters have been
+# clock only counts when the device has been running CLOCK_INVALID29_UPTIME seconds without time,
+# because the device that sends the 29 gets the time from the datalogger by itself).
+# Dataloggers that do not answer the read and never send 29 records get the clock set when their inverters have been
 # active for CLOCK_FALLBACK_ACTIVE seconds.
 CLOCK_MAX_DRIFT = 120            # seconds
 CLOCK_SET_INTERVAL = 6 * 3600    # seconds between clock commands (not for an invalid clock)
@@ -185,7 +191,7 @@ CLOCK_INVALID_INTERVAL = 60      # seconds between clock commands for an invalid
 CLOCK_READ_INTERVAL = 6 * 3600   # seconds between periodic clock reads
 CLOCK_READ_TIMEOUT = 15          # seconds to wait for the answer to a clock read
 CLOCK_READ_MIN_INTERVAL = 60     # seconds between clock reads triggered by 29 records
-CLOCK_INVALID29_UPTIME = 600     # fallback: act on an invalid 29 clock only when the stick runs this long without time
+CLOCK_INVALID29_UPTIME = 600     # fallback: act on an invalid 29 clock only when the device runs this long without time
 CLOCK_DRIFT_WINDOW = 3600        # fallback: seconds of 29 records used for the drift estimate
 CLOCK_MIN_SAMPLES = 3            # fallback: 29 records needed in the window before acting on drift
 CLOCK_FALLBACK_ACTIVE = 3600     # fallback: seconds of continuous data records without any 29 record
@@ -198,8 +204,8 @@ def clockstate(loggerid):
     return clockreg.setdefault(loggerid, {"has29": False, "samples": [], "lastset": 0.0, "firstdata": None, "lastdata": None,
                                           "readsupported": None, "readpending": 0.0, "lastread": 0.0})
 
-def stick_uptime(text):
-    """Seconds since an RF stick started, from a reset clock text like 2000-00-00 00:02:06."""
+def device_uptime(text):
+    """Seconds since the device that sent the 29 record started, from a reset clock text like 2000-00-00 00:02:06."""
     m = CLOCK_PATTERN.search(text.encode() if isinstance(text, str) else text)
     if not m:
         return 0
@@ -1066,6 +1072,12 @@ class sendrecvserver:
                         #set last reference time (for removing inactive connections)
                         self.lastmessage[s] = time.time()
 
+                        # 1.0.4 (SFM): check the CRC before the record is forwarded or processed
+                        if not record_crc_ok(data):
+                            logger.warning("handle_readble_socket, record with invalid CRC discarded (not forwarded, not acknowledged)")
+                            logger.debug("\n{0}".format(format_multi_line("\t", data)))
+                            continue
+
                         # pass data to growatt
                         if conf.serverpassthrough:
                             if not self.passthrough(conf, s, data):
@@ -1385,18 +1397,18 @@ class sendrecvserver:
             now = time.time()
             self.check_clock_read_timeout(loggerid)
             if st["readsupported"] is not False:
-                # the 29 clock is the clock of the RF stick: a reset clock means the stick restarted,
+                # the 29 clock is the clock of the device that sends it: a reset clock means it restarted,
                 # check the datalogger clock itself instead of setting it
                 if clock is None and not st["readpending"] and now - st["lastread"] > CLOCK_READ_MIN_INTERVAL:
-                    self.send_clock_read(protocol, loggerid, qname, f"RF stick restarted (29 clock {text})")
+                    self.send_clock_read(protocol, loggerid, qname, f"status record (29) shows a reset clock ({text})")
                 return
             if clock is None:
-                # fallback: a reset stick clock counts the time since the stick started. A stick takes
-                # the time from the datalogger by itself within minutes, so only act when the stick has
+                # fallback: a reset 29 clock counts the time since the device started. The device takes
+                # the time from the datalogger by itself within minutes, so only act when it has
                 # been running for CLOCK_INVALID29_UPTIME seconds and its clock is still invalid.
-                uptime = stick_uptime(text)
+                uptime = device_uptime(text)
                 if uptime >= CLOCK_INVALID29_UPTIME and now - st["lastset"] > CLOCK_INVALID_INTERVAL:
-                    self.send_clock(protocol, loggerid, qname, f"invalid datalogger clock {text} (stick running {uptime} s without time)")
+                    self.send_clock(protocol, loggerid, qname, f"invalid datalogger clock {text} (device running {uptime} s without time)")
                 return
             # the clock is read when the record is built, so delivery delay only makes it look later:
             # the highest drift in the window is the best estimate
